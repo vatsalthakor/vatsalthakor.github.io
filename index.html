@@ -1356,10 +1356,28 @@ body.lightbox-open { overflow: hidden; }
       .btn { width: 100%; justify-content: center; }
       .about-actions { flex-direction: column; }
     }
+
+    /* ── BACKGROUND ANIMATION ── */
+    #bg-lattice {
+      position: fixed;
+      top: 0; left: 0;
+      z-index: -1;
+      pointer-events: none;
+      /* quieter behind the text column */
+      -webkit-mask-image: linear-gradient(90deg, #000, rgba(0,0,0,0.45) 30%, rgba(0,0,0,0.45) 70%, #000);
+      mask-image: linear-gradient(90deg, #000, rgba(0,0,0,0.45) 30%, rgba(0,0,0,0.45) 70%, #000);
+    }
+    @media (max-width: 720px) {
+      #bg-lattice { opacity: 0.6; -webkit-mask-image: none; mask-image: none; }
+    }
+    @media print { #bg-lattice { display: none; } }
   </style>
 </head>
 
 <body>
+
+<!-- Decorative background animation -->
+<canvas id="bg-lattice" aria-hidden="true"></canvas>
 
 <!-- ── NAVIGATION ── -->
 <div class="nav-outer">
@@ -2490,6 +2508,207 @@ Machine Learning</p>
   /* ── INITIAL LOAD ── */
   renderBlogList();
   route();
+</script>
+
+<script>
+/* ── BACKGROUND ANIMATION: III-nitride lattice ──
+   Hexagonal lattice, electrons (dots) and holes (rings) drifting along
+   the bonds, and soft long-wavelength light where carriers recombine.
+   Self-contained: remove this block and the canvas to switch it off. */
+(() => {
+  const canvas = document.getElementById('bg-lattice');
+  const ctx = canvas && canvas.getContext('2d');
+  if (!ctx) return;
+
+  // Tune the look here
+  const CFG = {
+    bond: 46,        // lattice spacing in px
+    area: 52000,     // one carrier per this many px² (higher = calmer)
+    speed: 30,       // carrier speed in px per second
+    emitEvery: 2.6   // seconds between light emissions
+  };
+  const ELECTRON = '126,162,255', HOLE = '255,184,107';
+  const LIGHT = ['110,231,160', '255,196,107', '255,122,107']; // green, amber, red
+
+  const still = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const base = document.createElement('canvas');
+  const bctx = base.getContext('2d');
+  const mouse = { x: -1e4, y: -1e4 };
+  let W = 0, H = 0, nodes = [], carriers = [], flashes = [];
+  let last = 0, sinceEmit = 0, frame = 0;
+
+  function dot(c, x, y, r, fill) {
+    c.fillStyle = fill;
+    c.beginPath();
+    c.arc(x, y, r, 0, Math.PI * 2);
+    c.fill();
+  }
+
+  function glow(c, x, y, r, rgb, alpha) {
+    const g = c.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, `rgba(${rgb},${alpha})`);
+    g.addColorStop(1, `rgba(${rgb},0)`);
+    dot(c, x, y, r, g);
+  }
+
+  function ring(x, y, r, rgb, alpha) {
+    ctx.strokeStyle = `rgba(${rgb},${alpha})`;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  function buildLattice() {
+    const a = CFG.bond, dx = Math.sqrt(3) * a;
+    const corners = [[0,-2],[1,-1],[1,1],[0,2],[-1,1],[-1,-1]];
+    const seen = new Map();
+    nodes = [];
+    for (let r = -1; r * 1.5 * a < H + a; r++) {
+      for (let c = -1; c * dx < W + dx; c++) {
+        const ids = corners.map(([ox, oy], k) => {
+          const ux = 2 * c + (r & 1) + ox, uy = 3 * r + oy, key = ux + ',' + uy;
+          if (!seen.has(key)) {
+            seen.set(key, nodes.length);
+            nodes.push({ x: ux * dx / 2, y: uy * a / 2, type: k % 2, next: new Set() });
+          }
+          return seen.get(key);
+        });
+        ids.forEach((n, k) => {
+          const m = ids[(k + 1) % 6];
+          nodes[n].next.add(m);
+          nodes[m].next.add(n);
+        });
+      }
+    }
+  }
+
+  // The static layer is drawn once and reused every frame
+  function paintBase(dpr) {
+    bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    glow(bctx, W * 0.85, H * 0.1, Math.max(W, H) * 0.6, '91,138,255', 0.11);
+    glow(bctx, W * 0.1, H * 0.95, Math.max(W, H) * 0.5, '64,190,170', 0.07);
+    bctx.strokeStyle = 'rgba(126,162,255,0.09)';
+    bctx.beginPath();
+    nodes.forEach((n, i) => n.next.forEach(j => {
+      if (j > i) { bctx.moveTo(n.x, n.y); bctx.lineTo(nodes[j].x, nodes[j].y); }
+    }));
+    bctx.stroke();
+    nodes.forEach(n => dot(bctx, n.x, n.y, n.type ? 1.3 : 2.1, 'rgba(160,184,255,0.2)'));
+  }
+
+  // Mostly follows the drift direction, with some random scattering
+  function pick(from, prev, dir) {
+    const options = [...nodes[from].next].filter(n => n !== prev);
+    if (!options.length) return prev;
+    const ahead = options.filter(n => (nodes[n].x - nodes[from].x) * dir > 1);
+    const pool = ahead.length && Math.random() < 0.75 ? ahead : options;
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+
+  function spawn(hole) {
+    const from = Math.floor(Math.random() * nodes.length);
+    const dir = hole ? -1 : 1;
+    return { hole, dir, from, to: pick(from, -1, dir), t: Math.random(), age: 0, x: -1e4, y: -1e4 };
+  }
+
+  function draw(dt) {
+    ctx.clearRect(0, 0, W, H);
+    ctx.drawImage(base, 0, 0, W, H);
+    ctx.lineWidth = 1;
+
+    // Lattice sites light up gently near the cursor
+    nodes.forEach(n => {
+      const d = Math.hypot(n.x - mouse.x, n.y - mouse.y);
+      if (d < 120) dot(ctx, n.x, n.y, 2.4, `rgba(${ELECTRON},${0.55 * (1 - d / 120)})`);
+    });
+
+    carriers.forEach((p, i) => {
+      p.age += dt;
+      p.t += dt * CFG.speed / CFG.bond;
+      if (p.t >= 1) {
+        p.t %= 1;
+        const prev = p.from;
+        p.from = p.to;
+        p.to = pick(p.from, prev, p.dir);
+      }
+      const a = nodes[p.from], b = nodes[p.to];
+      p.x = a.x + (b.x - a.x) * p.t;
+      p.y = a.y + (b.y - a.y) * p.t;
+      if (p.x < -20 || p.x > W + 20) { carriers[i] = spawn(p.hole); return; }
+
+      const fade = Math.min(p.age, 1), rgb = p.hole ? HOLE : ELECTRON;
+      const tail = Math.max(p.t - 0.6, 0);
+      ctx.strokeStyle = `rgba(${rgb},${0.3 * fade})`;
+      ctx.beginPath();
+      ctx.moveTo(a.x + (b.x - a.x) * tail, a.y + (b.y - a.y) * tail);
+      ctx.lineTo(p.x, p.y);
+      ctx.stroke();
+      glow(ctx, p.x, p.y, 9, rgb, 0.3 * fade);
+      if (p.hole) ring(p.x, p.y, 2.4, rgb, 0.8 * fade);
+      else dot(ctx, p.x, p.y, 2, `rgba(${rgb},${0.85 * fade})`);
+    });
+
+    sinceEmit += dt;
+    if (sinceEmit > CFG.emitEvery && carriers.length) {
+      sinceEmit = 0;
+      const i = Math.floor(Math.random() * carriers.length), p = carriers[i];
+      flashes.push({ x: p.x, y: p.y, age: 0, rgb: LIGHT[Math.floor(Math.random() * LIGHT.length)] });
+      carriers[i] = spawn(p.hole);
+    }
+
+    flashes = flashes.filter(f => (f.age += dt) < 2.4);
+    flashes.forEach(f => {
+      const k = f.age / 2.4;
+      const strength = Math.min(k * 8, 1) * (1 - k);
+      glow(ctx, f.x, f.y, 22 + 48 * k, f.rgb, 0.4 * strength);
+      ring(f.x, f.y, 6 + 64 * k, f.rgb, 0.3 * strength);
+    });
+  }
+
+  function tick(now) {
+    const dt = Math.min(Math.max((now - last) / 1000, 0), 0.05);
+    last = now;
+    draw(dt);
+    frame = requestAnimationFrame(tick);
+  }
+
+  // Visitors who prefer reduced motion get a still lattice
+  function start() {
+    cancelAnimationFrame(frame);
+    if (still.matches) {
+      ctx.clearRect(0, 0, W, H);
+      ctx.drawImage(base, 0, 0, W, H);
+    } else {
+      last = performance.now();
+      frame = requestAnimationFrame(tick);
+    }
+  }
+
+  function resize() {
+    const w = window.innerWidth, h = window.innerHeight;
+    if (w === W && h <= H) return; // ignore mobile address-bar changes
+    W = w; H = h;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    [canvas, base].forEach(c => { c.width = W * dpr; c.height = H * dpr; });
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    buildLattice();
+    paintBase(dpr);
+    const count = Math.max(10, Math.min(40, Math.round(W * H / CFG.area)));
+    carriers = Array.from({ length: count }, (_, i) => spawn(i % 2 === 1));
+    flashes = [];
+    start();
+  }
+
+  window.addEventListener('resize', resize);
+  window.addEventListener('pointermove', e => {
+    if (e.pointerType === 'mouse') { mouse.x = e.clientX; mouse.y = e.clientY; }
+  }, { passive: true });
+  document.documentElement.addEventListener('pointerleave', () => { mouse.x = mouse.y = -1e4; });
+  if (still.addEventListener) still.addEventListener('change', start);
+  resize();
+})();
 </script>
 
 </body>
